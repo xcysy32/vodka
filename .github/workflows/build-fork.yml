@@ -1,0 +1,129 @@
+name: Build fork (AMD shadow-tile fix)
+
+# Fork of skuza-oss/vodka that carries only the single upstream fix from
+# PR #1201: 26fae03294aabc75172c3053642acb6fcb7aa7d9
+# "shader: fold negated branch conditions to avoid AMD shadow-tile miscompile".
+# Mirrors what .github/workflows/check.yml uses on windows-2025 plus the real
+# release build from scripts/build-release.ps1.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'amd-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-fork-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Show what is being built
+        run: |
+          git log --oneline -3
+          git log -1 --format='%H%n%an <%ae>%n%s%n%b'
+
+      - name: Confirm the AMD shadow-tile fix is in this checkout
+        run: |
+          $file = 'crates\larp-shader\src\emit\bitcode\opt.rs'
+          if (-not (Select-String -Path $file -Pattern 'branch_on_plain_conditions' -SimpleMatch -Quiet)) {
+            throw "The AMD shadow-tile fix is not in $file - wrong branch?"
+          }
+          Write-Host 'Fix present.'
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: |
+          rustup show
+          cargo --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install pnpm (version used by upstream check.yml)
+        run: |
+          npm install --global pnpm@11.21.0
+          pnpm --version
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # scripts/build-release.ps1 prefers the newest Windows Kits dxc.exe, which
+      # the windows-2025 image has. That SDK dxc ships without dxil.dll, so prove
+      # a real compile+validate works first and fall back to the standalone DXC
+      # release if it does not.
+      - name: Locate a working DXC
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $sdkDxc = Get-ChildItem -LiteralPath $kits -Directory -ErrorAction SilentlyContinue |
+            Where-Object Name -Match '^\d+\.\d+(\.\d+){0,2}$' |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+
+          function Test-Dxc([string]$Exe) {
+            if (-not $Exe -or -not (Test-Path -LiteralPath $Exe -PathType Leaf)) { return $false }
+            $dir = Join-Path $env:RUNNER_TEMP ('dxc-probe-' + [guid]::NewGuid().ToString('N'))
+            [void][IO.Directory]::CreateDirectory($dir)
+            try {
+              Set-Content -LiteralPath (Join-Path $dir 'p.hlsl') -Encoding Ascii -Value @(
+                'RWStructuredBuffer<uint> o : register(u0);',
+                '[numthreads(1,1,1)] void main() { o[0] = 1u; }'
+              )
+              Push-Location $dir
+              try {
+                & $Exe -T cs_6_6 -E main p.hlsl -Fo p.dxil *>&1 | Out-Host
+                return ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath (Join-Path $dir 'p.dxil'))
+              } finally { Pop-Location }
+            } finally {
+              Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $dxc = $sdkDxc
+          if (-not (Test-Dxc $sdkDxc)) {
+            Write-Host "SDK dxc '$sdkDxc' failed a probe compile; installing the standalone DXC release."
+            $zip = Join-Path $env:RUNNER_TEMP 'dxc.zip'
+            $dest = Join-Path $env:RUNNER_TEMP 'dxc'
+            Invoke-WebRequest -Uri 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip' -OutFile $zip
+            Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
+            $dxc = Get-ChildItem -LiteralPath $dest -Recurse -Filter dxc.exe |
+              Where-Object { $_.DirectoryName -match 'x64' } | Select-Object -First 1 -ExpandProperty FullName
+            if (-not (Test-Dxc $dxc)) { throw 'No working DXC found.' }
+          }
+
+          Write-Host "DXC: $dxc"
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build and package the portable release (no installer)
+        run: .\scripts\build-release.ps1 -SkipInstaller
+
+      - name: Show what was produced
+        run: |
+          Get-ChildItem -LiteralPath dist | Format-Table Name, Length, LastWriteTime
+          Get-Content -LiteralPath dist\SHA256SUMS.txt
+          Get-ChildItem -LiteralPath dist\vodka-win64 -Filter *.exe | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-win64-${{ github.sha }}
+          path: |
+            dist/vodka-win64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
